@@ -35,6 +35,8 @@ class MainActivity : Activity() {
     private val tabNames = listOf("جاري العمل", "مؤجل", "ملغي")
     private var tabIdx = 0
     private lateinit var tabBtn: TextView
+    private lateinit var detailsBox: CheckBox
+    private var lastTab = ""
 
     private val BG = Color.parseColor("#1A1A1A")
     private val CARD = Color.parseColor("#262626")
@@ -116,6 +118,17 @@ class MainActivity : Activity() {
         }
         root.addView(nearestBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
+        detailsBox = CheckBox(this).apply {
+            text = "اقرا تفاصيل كل أوردر (أبطأ، بس بيجيب رقم الأوردر والعميل)"
+            setTextColor(Color.parseColor("#D0D0D0"))
+            textSize = 13f
+            isChecked = getSharedPreferences("sorter", MODE_PRIVATE).getBoolean("details", true)
+            setOnCheckedChangeListener { _, v ->
+                getSharedPreferences("sorter", MODE_PRIVATE).edit().putBoolean("details", v).apply()
+            }
+        }
+        root.addView(detailsBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+
         status = TextView(this).apply {
             textSize = 14f
             setTextColor(ACCENT)
@@ -150,10 +163,12 @@ class MainActivity : Activity() {
             return
         }
         status.text = "بفتح بوسطة… ماتلمسش الشاشة"
+        lastTab = tabNames[tabIdx]
         startActivity(launch)
         handler.postDelayed({
             svc.scanOrders(
                 tab = tabNames[tabIdx],
+                withDetails = detailsBox.isChecked,
                 onStatus = { s -> toMain { status.text = s } },
                 onDone = { cards, err ->
                     if (cards == null) {
@@ -228,12 +243,15 @@ class MainActivity : Activity() {
             if (o.cod.isNotEmpty()) card.addView(field("المبلغ", o.cod))
             for (x in o.extras) card.addView(field("تفاصيل", x))
 
-            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            if (o.phone.isNotEmpty()) {
-                actions.addView(btn("📞 اتصال", false) {
-                    startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${o.phone}")))
-                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-                actions.addView(btn("💬 واتساب", false) {
+            val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row1.addView(btn("📞 اتصال", false) {
+                if (o.phone.isEmpty()) noPhone()
+                else startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${o.phone}")))
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+            row1.addView(btn("💬 واتساب", false) {
+                if (o.phone.isEmpty()) {
+                    noPhone()
+                } else {
                     val d = o.phone.filter { it.isDigit() }
                     val intl = when {
                         d.startsWith("20") -> d
@@ -245,19 +263,22 @@ class MainActivity : Activity() {
                     } catch (e: Exception) {
                         Toast.makeText(this, "مقدرتش أفتح واتساب", Toast.LENGTH_SHORT).show()
                     }
-                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-            }
-            if (o.address.isNotEmpty()) {
-                actions.addView(btn("🗺 خريطة", false) {
-                    val q = Uri.encode(o.address)
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$q")))
-                    } catch (e: Exception) {
-                        Toast.makeText(this, "مفيش تطبيق خرائط", Toast.LENGTH_SHORT).show()
-                    }
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-            }
-            card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(row1, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+            val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row2.addView(btn("🗺 خريطة", false) {
+                if (o.address.isEmpty()) return@btn
+                val q = Uri.encode(o.address)
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=$q")))
+                } catch (e: Exception) {
+                    Toast.makeText(this, "مفيش تطبيق خرائط", Toast.LENGTH_SHORT).show()
+                }
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+            row2.addView(btn("↗ افتحه في بوسطة", false) { openInBosta(o) }, LinearLayout.LayoutParams(0, -2, 1f))
+            card.addView(row2, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
 
             // النصوص الخام زي ما اتقرت، للتأكد إن التقسيم صح
             card.addView(TextView(this).apply {
@@ -268,6 +289,34 @@ class MainActivity : Activity() {
 
             ordersBox.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         }
+    }
+
+    private fun noPhone() {
+        Toast.makeText(this, "رقم العميل مش ظاهر في بوسطة. افتح الأوردر هناك واتصل منه", Toast.LENGTH_LONG).show()
+    }
+
+    /** بيفتح الأوردر ده نفسه جوه بوسطة (بيدوّر عليه في القايمة ويدوس عليه). */
+    private fun openInBosta(o: Order) {
+        val svc = DumpService.instance
+        val launch = packageManager.getLaunchIntentForPackage(DumpService.BOSTA)
+        if (svc == null || launch == null || !enabled()) {
+            Toast.makeText(this, "فعّل الخدمة وتأكد إن بوسطة متسطّب", Toast.LENGTH_LONG).show()
+            return
+        }
+        status.text = "بفتح الأوردر في بوسطة…"
+        startActivity(launch)
+        handler.postDelayed({
+            svc.openOrder(
+                tab = lastTab.ifEmpty { null },
+                address = o.address,
+                onStatus = { s -> toMain { status.text = s } },
+                onDone = { err ->
+                    toMain {
+                        status.text = err ?: ""
+                    }
+                }
+            )
+        }, 2000L)
     }
 
     // ------------------------------------------------------------ تشخيص

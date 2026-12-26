@@ -6,7 +6,11 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /** كل النصوص اللي جوه كارت أوردر واحد في بوسطة، زي ما ظهرت على الشاشة. */
-data class RawCard(val texts: List<String>, val fields: Map<String, String> = emptyMap())
+data class RawCard(
+    val texts: List<String>,
+    val fields: Map<String, String> = emptyMap(),
+    val details: List<String> = emptyList()
+)
 
 /**
  * خدمة قراءة الشاشة:
@@ -145,43 +149,96 @@ class DumpService : AccessibilityService() {
         return null
     }
 
-    /** بتشتغل في thread لوحدها. tab = اسم التاب (مثلاً "جاري العمل") أو null للتاب الحالي. */
-    fun scanOrders(tab: String?, onStatus: (String) -> Unit, onDone: (List<RawCard>?, String?) -> Unit) {
+    private fun cardKey(card: AccessibilityNodeInfo): String {
+        val f = LinkedHashMap<String, String>()
+        for (i in 0 until card.childCount) gatherFields(card.getChild(i), f)
+        val t = ArrayList<String>()
+        gatherTexts(card, t)
+        return f["orderCardAddress"] ?: t.joinToString("|")
+    }
+
+    private fun collectCardNodes(n: AccessibilityNodeInfo?, out: MutableList<AccessibilityNodeInfo>, depth: Int = 0) {
+        if (n == null || depth > 30 || isSkipped(n)) return
+        if (isOrderCard(n)) {
+            out.add(n)
+            return
+        }
+        for (i in 0 until n.childCount) collectCardNodes(n.getChild(i), out, depth + 1)
+    }
+
+    private fun onBosta(): Boolean = rootInActiveWindow?.packageName?.toString() == BOSTA
+
+    private fun selectTab(tab: String, onStatus: (String) -> Unit) {
+        val rt = rootInActiveWindow ?: return
+        val tabs = findById(rt, "routeListStateTabs")
+        val target = clickableAncestor(findByText(tabs, tab))
+        if (target != null) {
+            onStatus("بفتح تاب $tab…")
+            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            Thread.sleep(1500)
+        }
+    }
+
+    private fun scrollToTop() {
+        var content = findById(rootInActiveWindow, "routeListContent")
+        var back = 0
+        while (content != null && back < 40) {
+            val sc = findScrollable(content) ?: content.takeIf { it.isScrollable } ?: break
+            if (!sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) break
+            Thread.sleep(250)
+            content = findById(rootInActiveWindow, "routeListContent")
+            back++
+        }
+    }
+
+    private fun waitForList() {
+        for (i in 0 until 14) {
+            val rt = rootInActiveWindow
+            if (rt != null && rt.packageName?.toString() == BOSTA && findById(rt, "routeListContent") != null) {
+                Thread.sleep(600)
+                return
+            }
+            Thread.sleep(300)
+        }
+    }
+
+    /** لو شاشة تفاصيل الأوردر مفتوحة: بترجّع كل نصوصها، وبترجع للقايمة. */
+    private fun readDetailsAndGoBack(): List<String>? {
+        val rt = rootInActiveWindow ?: return null
+        if (rt.packageName?.toString() != BOSTA || findById(rt, "deliveryDetailsTopAppBar") == null) return null
+        val t = ArrayList<String>()
+        gatherTexts(rt, t)
+        performGlobalAction(GLOBAL_ACTION_BACK)
+        waitForList()
+        return t
+    }
+
+    /**
+     * بتشتغل في thread لوحدها.
+     * tab = اسم التاب (مثلاً "جاري العمل") أو null للتاب الحالي.
+     * withDetails = تفتح كل أوردر وتقرا شاشة تفاصيله (رقم الأوردر والعميل) وترجع.
+     */
+    fun scanOrders(
+        tab: String?,
+        withDetails: Boolean,
+        onStatus: (String) -> Unit,
+        onDone: (List<RawCard>?, String?) -> Unit
+    ) {
         Thread {
             try {
-                var root = rootInActiveWindow
-                if (root == null || root.packageName?.toString() != BOSTA) {
+                val first = rootInActiveWindow
+                if (first == null || first.packageName?.toString() != BOSTA) {
                     onDone(null, "افتح بوسطة على شاشة خط السير وجرّب تاني")
                     return@Thread
                 }
-                if (findById(root, "routeListContent") == null) {
+                if (findById(first, "routeListContent") == null) {
                     onDone(null, "مش لاقي شاشة خط السير. افتحها وجرّب تاني")
                     return@Thread
                 }
+                if (tab != null) selectTab(tab, onStatus)
+                scrollToTop()
 
-                // اختيار التاب
-                if (tab != null) {
-                    val tabs = findById(root, "routeListStateTabs")
-                    val target = clickableAncestor(findByText(tabs, tab))
-                    if (target != null) {
-                        onStatus("بفتح تاب $tab…")
-                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                        Thread.sleep(1500)
-                    }
-                }
-
-                // الرجوع لأول القايمة
-                root = rootInActiveWindow
-                var content = findById(root, "routeListContent")
-                var back = 0
-                while (content != null && back < 40) {
-                    val sc = findScrollable(content) ?: content.takeIf { it.isScrollable } ?: break
-                    if (!sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) break
-                    Thread.sleep(250)
-                    content = findById(rootInActiveWindow, "routeListContent")
-                    back++
-                }
-
+                // المرحلة 1: قراءة الكروت من القايمة
                 val cards = LinkedHashMap<String, RawCard>()
                 var stale = 0
                 var steps = 0
@@ -208,9 +265,87 @@ class DumpService : AccessibilityService() {
                     if (scroller == null || !scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break
                     Thread.sleep(800)
                 }
+
+                // المرحلة 2: فتح كل أوردر وقراءة تفاصيله
+                if (withDetails && cards.isNotEmpty()) {
+                    scrollToTop()
+                    val done = HashSet<String>()
+                    var idle = 0
+                    var guard = 0
+                    while (guard < 400) {
+                        guard++
+                        val rt = rootInActiveWindow
+                        val ct = if (rt != null && rt.packageName?.toString() == BOSTA) findById(rt, "routeListContent") else null
+                        if (ct == null) break
+                        val nodes = ArrayList<AccessibilityNodeInfo>()
+                        collectCardNodes(ct, nodes)
+                        val target = nodes.firstOrNull { cardKey(it) !in done }
+                        if (target != null) {
+                            idle = 0
+                            val key = cardKey(target)
+                            done.add(key)
+                            onStatus("بقرا تفاصيل أوردر ${done.size}/${cards.size}…")
+                            if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                                Thread.sleep(1700)
+                                val d = readDetailsAndGoBack()
+                                val old = cards[key]
+                                if (d != null && old != null) cards[key] = RawCard(old.texts, old.fields, d)
+                            }
+                            continue
+                        }
+                        idle++
+                        if (idle >= 3) break
+                        val sc = findScrollable(ct) ?: ct.takeIf { it.isScrollable } ?: break
+                        if (!sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break
+                        Thread.sleep(800)
+                    }
+                }
                 onDone(cards.values.toList(), null)
             } catch (e: Throwable) {
                 onDone(null, e.message ?: e.javaClass.simpleName)
+            }
+        }.start()
+    }
+
+    /** بتفتح أوردر معيّن في بوسطة (بالعنوان) من شاشة خط السير. بترجّع null لو نجحت أو رسالة الخطأ. */
+    fun openOrder(tab: String?, address: String, onStatus: (String) -> Unit, onDone: (String?) -> Unit) {
+        Thread {
+            try {
+                val first = rootInActiveWindow
+                if (first == null || first.packageName?.toString() != BOSTA) {
+                    onDone("افتح بوسطة الأول")
+                    return@Thread
+                }
+                // لو على شاشة تفاصيل، ارجع للقايمة
+                if (findById(first, "routeListContent") == null) {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    waitForList()
+                }
+                if (tab != null) selectTab(tab, onStatus)
+                scrollToTop()
+                var idle = 0
+                for (i in 0 until 60) {
+                    val rt = rootInActiveWindow
+                    val ct = if (rt != null && rt.packageName?.toString() == BOSTA) findById(rt, "routeListContent") else null
+                    if (ct == null) {
+                        onDone("مش لاقي شاشة خط السير")
+                        return@Thread
+                    }
+                    val nodes = ArrayList<AccessibilityNodeInfo>()
+                    collectCardNodes(ct, nodes)
+                    val hit = nodes.firstOrNull { cardKey(it) == address }
+                    if (hit != null) {
+                        onDone(if (hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)) null else "معرفتش أفتح الأوردر")
+                        return@Thread
+                    }
+                    idle++
+                    val sc = findScrollable(ct) ?: ct.takeIf { it.isScrollable }
+                    if (sc == null || !sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break
+                    Thread.sleep(800)
+                }
+                onDone("مش لاقي الأوردر في التاب ده")
+            } catch (e: Throwable) {
+                onDone(e.message ?: e.javaClass.simpleName)
             }
         }.start()
     }

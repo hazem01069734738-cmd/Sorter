@@ -22,6 +22,7 @@ data class Order(
 /** تحويل كروت بوسطة الخام لحقول، بالاعتماد على أسماء العناصر (ids) في بوسطة. */
 object Parser {
     private val phoneRe = Regex("(?<!\\d)(?:\\+?20)?0?1[0125]\\d{8}(?!\\d)")
+    private val hashRe = Regex("#\\s?(\\d{6,})")
     private val arabicRe = Regex("[\\u0600-\\u06FF]")
     private val stopRe = Regex("\\s(?:قرية|قريه|شارع|ش|عمارة|عماره|عقار|بالقرب|بجوار|أمام|امام|ميدان|برج|مبنى)(?=\\s|$)")
 
@@ -62,7 +63,7 @@ object Parser {
             return null
         }
 
-        val allTexts = c.texts.map { norm(it.trim()) }
+        val allTexts = (c.texts + c.details).map { norm(it.trim()) }
 
         var address = pick("address") ?: ""
         if (address.isEmpty()) {
@@ -74,7 +75,10 @@ object Parser {
             ?: allTexts.firstNotNullOfOrNull { phoneRe.find(it)?.value }
             ?: ""
 
-        val id = pick("tracking", "barcode", "ordernumber", "orderid", "shipment")?.let { norm(it) } ?: ""
+        // رقم الأوردر في بوسطة بيبقى مكتوب جنبه # (بيظهر في شاشة التفاصيل)
+        val id = allTexts.firstNotNullOfOrNull { hashRe.find(it)?.groupValues?.get(1) }
+            ?: pick("tracking", "barcode", "ordernumber", "orderid", "shipment")?.let { norm(it).filter { ch -> ch.isDigit() } }
+            ?: ""
         val customer = pick("customer", "consignee", "receiver", "recipient") ?: ""
         val business = pick("business", "merchant", "store") ?: ""
         val cod = pick("cod", "amount", "price", "cash")?.let { norm(it) } ?: ""
@@ -86,7 +90,8 @@ object Parser {
             .filter { !it.key.contains("Button", ignoreCase = true) && it.key !in used }
             .map { it.value }
 
-        return Order(id, phone, customer, business, cod, area, address, extras, c.texts)
+        val raw = if (c.details.isEmpty()) c.texts else c.texts + listOf("— التفاصيل —") + c.details
+        return Order(id, phone, customer, business, cod, area, address, extras, raw)
     }
 }
 
