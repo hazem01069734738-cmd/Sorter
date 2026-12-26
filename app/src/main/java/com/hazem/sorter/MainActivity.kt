@@ -32,6 +32,9 @@ class MainActivity : Activity() {
     private lateinit var ordersBox: LinearLayout
     private lateinit var nearestBox: CheckBox
     private var orders: List<Order> = emptyList() // في الذاكرة بس، بتتمسح لما التطبيق يتقفل
+    private val tabNames = listOf("جاري العمل", "مؤجل", "ملغي")
+    private var tabIdx = 0
+    private lateinit var tabBtn: TextView
 
     private val BG = Color.parseColor("#1A1A1A")
     private val CARD = Color.parseColor("#262626")
@@ -91,6 +94,11 @@ class MainActivity : Activity() {
         row1.addView(btn("🔍 تشخيص", false) { startDiag() }, LinearLayout.LayoutParams(0, -2, 1f))
         root.addView(row1, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
 
+        tabBtn = btn("التاب: ${tabNames[0]} ▾", false) {
+            tabIdx = (tabIdx + 1) % tabNames.size
+            tabBtn.text = "التاب: ${tabNames[tabIdx]} ▾"
+        }
+        root.addView(tabBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         root.addView(btn("2) اقرا الأوردرات من بوسطة") { startScan() },
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
 
@@ -145,6 +153,7 @@ class MainActivity : Activity() {
         startActivity(launch)
         handler.postDelayed({
             svc.scanOrders(
+                tab = tabNames[tabIdx],
                 onStatus = { s -> toMain { status.text = s } },
                 onDone = { cards, err ->
                     if (cards == null) {
@@ -211,14 +220,31 @@ class MainActivity : Activity() {
                 setTextColor(ACCENT)
             })
             card.addView(field("رقم الأوردر", o.id))
+            if (o.customer.isNotEmpty()) card.addView(field("اسم العميل", o.customer))
             card.addView(field("رقم العميل", o.phone))
             card.addView(field("المكان", o.area))
             card.addView(field("الموقع", o.address))
+            if (o.business.isNotEmpty()) card.addView(field("المتجر", o.business))
+            if (o.cod.isNotEmpty()) card.addView(field("المبلغ", o.cod))
+            for (x in o.extras) card.addView(field("تفاصيل", x))
 
             val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             if (o.phone.isNotEmpty()) {
                 actions.addView(btn("📞 اتصال", false) {
                     startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${o.phone}")))
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+                actions.addView(btn("💬 واتساب", false) {
+                    val d = o.phone.filter { it.isDigit() }
+                    val intl = when {
+                        d.startsWith("20") -> d
+                        d.startsWith("0") -> "20" + d.substring(1)
+                        else -> "20$d"
+                    }
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$intl")))
+                    } catch (e: Exception) {
+                        Toast.makeText(this, "مقدرتش أفتح واتساب", Toast.LENGTH_SHORT).show()
+                    }
                 }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
             }
             if (o.address.isNotEmpty()) {

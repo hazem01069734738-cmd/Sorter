@@ -6,7 +6,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /** كل النصوص اللي جوه كارت أوردر واحد في بوسطة، زي ما ظهرت على الشاشة. */
-data class RawCard(val texts: List<String>)
+data class RawCard(val texts: List<String>, val fields: Map<String, String> = emptyMap())
 
 /**
  * خدمة قراءة الشاشة:
@@ -78,42 +78,133 @@ class DumpService : AccessibilityService() {
         for (i in 0 until n.childCount) gatherTexts(n.getChild(i), out, depth + 1)
     }
 
+    /** بيجمّع قيم العناصر اللي ليها id (زي orderCardAddress) جوه الكارت: id ← النص. */
+    private fun gatherFields(n: AccessibilityNodeInfo?, out: MutableMap<String, String>, depth: Int = 0) {
+        if (n == null || depth > 30) return
+        val id = n.viewIdResourceName
+        if (id != null) {
+            val t = ArrayList<String>()
+            gatherTexts(n, t)
+            if (t.isNotEmpty()) out.putIfAbsent(id.substringAfter(":id/"), t.joinToString(" "))
+        }
+        for (i in 0 until n.childCount) gatherFields(n.getChild(i), out, depth + 1)
+    }
+
+    private fun isOrderCard(n: AccessibilityNodeInfo): Boolean {
+        val id = n.viewIdResourceName ?: return false
+        return id.contains("OrderCard", ignoreCase = true) && !id.contains("Button", ignoreCase = true)
+    }
+
+    private fun addCard(card: RawCard, key: String, out: MutableMap<String, RawCard>) {
+        val old = out[key]
+        out[key] = if (old == null) card
+        else RawCard((old.texts + card.texts).distinct(), old.fields + card.fields)
+    }
+
     private fun collectCards(n: AccessibilityNodeInfo?, out: MutableMap<String, RawCard>, depth: Int = 0) {
         if (n == null || depth > 30 || isSkipped(n)) return
+        if (isOrderCard(n)) {
+            val texts = ArrayList<String>()
+            gatherTexts(n, texts)
+            val fields = LinkedHashMap<String, String>()
+            for (i in 0 until n.childCount) gatherFields(n.getChild(i), fields)
+            if (texts.isNotEmpty()) {
+                val key = fields["orderCardAddress"] ?: texts.joinToString("|")
+                addCard(RawCard(texts, fields), key, out)
+            }
+            return
+        }
+        // احتياطي لو الكارت مالوش id معروف
         val texts = ArrayList<String>()
         gatherTexts(n, texts)
         if (n.isClickable && texts.size >= 2) {
-            out.putIfAbsent(texts.joinToString("|"), RawCard(texts))
+            addCard(RawCard(texts), texts.joinToString("|"), out)
             return
         }
         for (i in 0 until n.childCount) collectCards(n.getChild(i), out, depth + 1)
     }
 
-    /** بتشتغل في thread لوحدها. onStatus و onDone بيتندهوا من thread الخلفية. */
-    fun scanOrders(onStatus: (String) -> Unit, onDone: (List<RawCard>?, String?) -> Unit) {
+    private fun findByText(n: AccessibilityNodeInfo?, text: String, depth: Int = 0): AccessibilityNodeInfo? {
+        if (n == null || depth > 30) return null
+        if (n.text?.toString()?.trim() == text) return n
+        for (i in 0 until n.childCount) {
+            val r = findByText(n.getChild(i), text, depth + 1)
+            if (r != null) return r
+        }
+        return null
+    }
+
+    private fun clickableAncestor(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        var c = n
+        var i = 0
+        while (c != null && i < 6) {
+            if (c.isClickable) return c
+            c = c.parent
+            i++
+        }
+        return null
+    }
+
+    /** بتشتغل في thread لوحدها. tab = اسم التاب (مثلاً "جاري العمل") أو null للتاب الحالي. */
+    fun scanOrders(tab: String?, onStatus: (String) -> Unit, onDone: (List<RawCard>?, String?) -> Unit) {
         Thread {
             try {
+                var root = rootInActiveWindow
+                if (root == null || root.packageName?.toString() != BOSTA) {
+                    onDone(null, "افتح بوسطة على شاشة خط السير وجرّب تاني")
+                    return@Thread
+                }
+                if (findById(root, "routeListContent") == null) {
+                    onDone(null, "مش لاقي شاشة خط السير. افتحها وجرّب تاني")
+                    return@Thread
+                }
+
+                // اختيار التاب
+                if (tab != null) {
+                    val tabs = findById(root, "routeListStateTabs")
+                    val target = clickableAncestor(findByText(tabs, tab))
+                    if (target != null) {
+                        onStatus("بفتح تاب $tab…")
+                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        Thread.sleep(1500)
+                    }
+                }
+
+                // الرجوع لأول القايمة
+                root = rootInActiveWindow
+                var content = findById(root, "routeListContent")
+                var back = 0
+                while (content != null && back < 40) {
+                    val sc = findScrollable(content) ?: content.takeIf { it.isScrollable } ?: break
+                    if (!sc.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) break
+                    Thread.sleep(250)
+                    content = findById(rootInActiveWindow, "routeListContent")
+                    back++
+                }
+
                 val cards = LinkedHashMap<String, RawCard>()
                 var stale = 0
                 var steps = 0
                 while (steps < 80) {
                     steps++
-                    val root = rootInActiveWindow
-                    if (root == null || root.packageName?.toString() != BOSTA) {
-                        onDone(null, "افتح بوسطة على شاشة خط السير وجرّب تاني")
+                    val rt = rootInActiveWindow
+                    if (rt == null || rt.packageName?.toString() != BOSTA) {
+                        onDone(null, "بوسطة اتقفلت أثناء القراءة")
                         return@Thread
                     }
-                    val content = findById(root, "routeListContent")
-                    if (content == null) {
-                        onDone(null, "مش لاقي شاشة خط السير. افتحها وجرّب تاني")
+                    val ct = findById(rt, "routeListContent")
+                    if (ct == null) {
+                        onDone(null, "مش لاقي شاشة خط السير")
                         return@Thread
                     }
-                    val before = cards.size
-                    collectCards(content, cards)
-                    if (cards.size == before) stale++ else stale = 0
+                    val beforeKeys = cards.size
+                    val beforeTexts = cards.values.sumOf { it.texts.size }
+                    collectCards(ct, cards)
+                    val changed = cards.size != beforeKeys || cards.values.sumOf { it.texts.size } != beforeTexts
+                    if (changed) stale = 0 else stale++
                     onStatus("قريت ${cards.size} أوردر…")
                     if (stale >= 2) break
-                    val scroller = findScrollable(content) ?: findScrollable(root)
+                    val scroller = findScrollable(ct) ?: ct.takeIf { it.isScrollable }
                     if (scroller == null || !scroller.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) break
                     Thread.sleep(800)
                 }

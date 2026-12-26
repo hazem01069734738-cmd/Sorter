@@ -9,21 +9,21 @@ import java.util.Locale
 data class Order(
     val id: String,
     val phone: String,
+    val customer: String,
+    val business: String,
+    val cod: String,
     val area: String,
     val address: String,
+    val extras: List<String>,
     val raw: List<String>,
     var distKm: Double? = null
 )
 
-/** تحويل كروت بوسطة الخام لحقول: رقم الأوردر، رقم العميل، المكان، الموقع (العنوان). */
+/** تحويل كروت بوسطة الخام لحقول، بالاعتماد على أسماء العناصر (ids) في بوسطة. */
 object Parser {
     private val phoneRe = Regex("(?<!\\d)(?:\\+?20)?0?1[0125]\\d{8}(?!\\d)")
-    private val idRe = Regex("(?<!\\d)\\d{6,}(?!\\d)")
     private val arabicRe = Regex("[\\u0600-\\u06FF]")
-    private val moneyRe = Regex("ج\\.?\\s?م|جنيه|EGP", RegexOption.IGNORE_CASE)
-    private val statusWords = setOf(
-        "جاري العمل", "مؤجل", "ملغي", "تم بنجاح", "توصيل", "استلام", "مرتجع", "تحصيل", "نقدي"
-    )
+    private val stopRe = Regex("\\s(?:قرية|قريه|شارع|ش|عمارة|عماره|عقار|بالقرب|بجوار|أمام|امام|ميدان|برج|مبنى)(?=\\s|$)")
 
     fun norm(s: String): String {
         val sb = StringBuilder(s.length)
@@ -39,27 +39,54 @@ object Parser {
         return sb.toString()
     }
 
+    /** المكان = بداية العنوان لحد أول كلمة تفصيلية (قرية، شارع، بالقرب…) */
+    fun areaOf(address: String): String {
+        val a = address.trim()
+        val m = stopRe.find(a)
+        if (m != null && m.range.first > 3) return a.substring(0, m.range.first).trim()
+        return a.split('،', ',').map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: ""
+    }
+
     fun parse(c: RawCard): Order {
-        val texts = c.texts.map { norm(it.trim()) }
+        val f = c.fields
+        val used = HashSet<String>()
 
-        val phone = texts.firstNotNullOfOrNull { phoneRe.find(it)?.value } ?: ""
-
-        val id = texts
-            .flatMap { t -> idRe.findAll(t).map { it.value }.toList() }
-            .firstOrNull { phone.isEmpty() || !phone.contains(it) } ?: ""
-
-        val words = texts.filter {
-            arabicRe.containsMatchIn(it) && it !in statusWords && !it.startsWith("نوع") && !moneyRe.containsMatchIn(it)
+        fun pick(vararg keys: String): String? {
+            for ((k, v) in f) {
+                if (k.contains("Button", ignoreCase = true)) continue
+                if (keys.any { k.contains(it, ignoreCase = true) }) {
+                    used.add(k)
+                    return v
+                }
+            }
+            return null
         }
-        val address = words.maxByOrNull { it.length } ?: ""
-        val shortOne = words
-            .filter { it != address && it.length in 2..30 }
-            .minByOrNull { it.length }
-        val area = shortOne
-            ?: address.split('،', ',', '-', '–').map { it.trim() }.lastOrNull { it.isNotEmpty() }
+
+        val allTexts = c.texts.map { norm(it.trim()) }
+
+        var address = pick("address") ?: ""
+        if (address.isEmpty()) {
+            address = allTexts.filter { arabicRe.containsMatchIn(it) }.maxByOrNull { it.length } ?: ""
+        }
+
+        val phoneField = pick("phone", "mobile")?.let { norm(it) }
+        val phone = (phoneField?.let { phoneRe.find(it)?.value ?: it })
+            ?: allTexts.firstNotNullOfOrNull { phoneRe.find(it)?.value }
             ?: ""
 
-        return Order(id, phone, area, address, c.texts)
+        val id = pick("tracking", "barcode", "ordernumber", "orderid", "shipment")?.let { norm(it) } ?: ""
+        val customer = pick("customer", "consignee", "receiver", "recipient") ?: ""
+        val business = pick("business", "merchant", "store") ?: ""
+        val cod = pick("cod", "amount", "price", "cash")?.let { norm(it) } ?: ""
+        val areaField = pick("area", "zone", "district", "city")
+        val area = areaField ?: areaOf(address)
+
+        // أي حقول تانية ليها id وماتعرفتش (غير الأزرار) بتتعرض عشان نتعلم منها
+        val extras = f.entries
+            .filter { !it.key.contains("Button", ignoreCase = true) && it.key !in used }
+            .map { it.value }
+
+        return Order(id, phone, customer, business, cod, area, address, extras, c.texts)
     }
 }
 
@@ -80,6 +107,7 @@ object Geo {
 
     /** بيبعت العنوان لخدمة الخرائط (Geocoder) ويرجّع (lat, lng) أو null. */
     fun geocode(ctx: Context, address: String): Pair<Double, Double>? {
+        if (address.isBlank()) return null
         return try {
             if (!Geocoder.isPresent()) return null
             val g = Geocoder(ctx, Locale("ar", "EG"))
@@ -109,9 +137,10 @@ object Sorter {
         for (o in list) {
             n++
             onStatus("بحدد مواقع الأوردرات… $n/${list.size}")
-            val key = o.address.ifEmpty { o.area }
-            if (key.isEmpty()) continue
-            val pos = cache.getOrPut(key) { Geo.geocode(ctx, key) } ?: continue
+            // أول محاولة بالعنوان الكامل، ولو فشلت بالمكان بس
+            val pos = cache.getOrPut(o.address) { Geo.geocode(ctx, o.address) }
+                ?: cache.getOrPut("area:" + o.area) { Geo.geocode(ctx, o.area) }
+                ?: continue
             o.distKm = Geo.distKm(me, pos.first, pos.second)
         }
         val withDist = grouped.filter { it.distKm != null }.sortedBy { it.distKm }
